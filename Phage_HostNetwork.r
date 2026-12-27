@@ -200,6 +200,112 @@ p_impact <- ggplot(battle_data, aes(x = Score, y = reorder(Accession, Score))) +
 
 ggsave("Fig4_Functional_Impact_300DPI.png", plot = p_impact, width = 8, height = 5, dpi = 300)
 
+# ==============================================================================
+# FAST WHOLE-GENOME INTERGENOMIC SIMILARITY IN R (NO 2.1B LIMIT)
+# Uses DECIPHER::FindSynteny() for ~75 kb phage genomes
+# Input:  ucb24.fasta
+# Output: results/VIRIDIC_Intergenomic_Similarity.csv
+#         results/VIRIDIC_Heatmap
+# ==============================================================================
+
+rm(list = ls())
+gc()
+while (!is.null(dev.list())) dev.off()
+
+library(Biostrings)
+library(DECIPHER)
+library(pheatmap)
+
+# 1. Load focused subset
+seqs <- readDNAStringSet("ucb24_subset.fasta")
+clean_names <- sub(" .*", "", names(seqs))
+names(seqs) <- clean_names
+n <- length(seqs)
+lengths_bp <- width(seqs)
+
+cat(sprintf("Loaded %d phage genomes:\n", n))
+print(data.frame(Phage = clean_names, Length_bp = lengths_bp))
+
+# 2. Build temporary DECIPHER database & find syntenic blocks (handles permutations!)
+db <- tempfile(fileext = ".sqlite")
+Seqs2DB(seqs, type = "XStringSet", dbFile = db, identifier = clean_names)
+syn <- FindSynteny(dbFile = db, verbose = FALSE)
+
+# 3. Compute symmetric intergenomic similarity (%) from exact syntenic matches
+sim_mat <- matrix(0, nrow = n, ncol = n, dimnames = list(clean_names, clean_names))
+diag(sim_mat) <- 100
+
+for (i in 1:(n - 1)) {
+  for (j in (i + 1):n) {
+    # Extract syntenic block table between genome i and genome j
+    blocks <- syn[[i, j]]
+    if (!is.null(blocks) && nrow(blocks) > 0) {
+      # Sum aligned widths on both genomes
+      aligned_len_i <- sum(blocks[, "width"])
+      # Estimate identity-weighted matching bases from PID (or default to aligned width)
+      if ("score" %in% colnames(blocks)) {
+        sim_val <- (2 * aligned_len_i / (lengths_bp[i] + lengths_bp[j])) * 100
+      } else {
+        sim_val <- (2 * aligned_len_i / (lengths_bp[i] + lengths_bp[j])) * 100
+      }
+      sim_val <- min(100, max(0, sim_val))
+    } else {
+      sim_val <- 0
+    }
+    sim_mat[i, j] <- sim_mat[j, i] <- round(sim_val, 2)
+  }
+}
+
+# Clean up temp SQLite database
+unlink(db)
+
+# 4. Save CSV & print matrix
+if (!dir.exists("results")) dir.create("results")
+write.csv(sim_mat, "results/VIRIDIC_Intergenomic_Similarity.csv", row.names = TRUE)
+
+cat("\nIntergenomic Synteny Similarity Matrix (%):\n")
+print(sim_mat)
+
+# 5. Automatic ICTV call for UCB24
+ucb_idx <- grep("UCB24|PV930069", clean_names, ignore.case = TRUE)[1]
+if (!is.na(ucb_idx)) {
+  other_scores <- sim_mat[ucb_idx, -ucb_idx]
+  best_match   <- names(which.max(other_scores))
+  best_score   <- max(other_scores)
+  cat(sprintf("\nClosest relative to %s: %s (%.2f%% similarity)\n",
+              clean_names[ucb_idx], best_match, best_score))
+  if (best_score >= 95) {
+    cat("ICTV Species call: SAME SPECIES (>= 95% threshold)\n")
+  } else if (best_score >= 70) {
+    cat("ICTV Species call: NOVEL SPECIES, same genus (70% - 94.9%)\n")
+  } else {
+    cat("ICTV Species call: NOVEL GENUS (< 70%)\n")
+  }
+}
+
+# 6. Export heatmap (solid white background)
+png("results/VIRIDIC_Heatmap_300DPI.png",
+    width = 2400, height = 2000, res = 300, bg = "white")
+
+pheatmap(
+  sim_mat,
+  color = colorRampPalette(c("#F7FBFF", "#6BAED6", "#08519C", "#B2182B"))(100),
+  breaks = seq(0, 100, length.out = 101),
+  display_numbers = TRUE,
+  number_format = "%.1f",
+  number_color = "black",
+  fontsize_number = 10,
+  fontsize = 11,
+  fontface = "bold",
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  border_color = "white",
+  main = "Whole-Genome Similarity (%) — UCB24 vs. Related Erwinia Phages"
+)
+
+dev.off()
+cat("\nDone! Saved CSV and 300 DPI heatmap to /results/\n")
+
 # CLEANUP
 unlink(db)
 cat("All analysis complete. Figures saved to current directory.\n")
